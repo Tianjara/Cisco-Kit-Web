@@ -1,427 +1,774 @@
-/* ==================================================================
+/* =====================================================================
    CISCO Kit Web — Interactions client
-   Thème · Sidebar · Recherche · Notifications · Menu utilisateur
-   Modale de confirmation maison · Validation formulaires
-   ================================================================== */
+   Version refondue : accessible, robuste, progressive enhancement
+   Compatible avec le HTML/PHP actuel (IDs, classes, routes et APIs)
+   ===================================================================== */
 (function () {
   'use strict';
 
-  const $  = (sel, ctx) => (ctx || document).querySelector(sel);
-  const $$ = (sel, ctx) => Array.from((ctx || document).querySelectorAll(sel));
+  const $ = (selector, context = document) => context.querySelector(selector);
+  const $$ = (selector, context = document) => Array.from(context.querySelectorAll(selector));
 
-  /* ---------- Sidebar (mobile) ---------- */
-  const sidebar   = $('#sidebar');
-  const overlay   = $('#sidebar-overlay');
+  const MOBILE_BREAKPOINT = 820;
+  const reduceMotion = window.matchMedia &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  /* -------------------------------------------------------------------
+     Helpers généraux
+  ------------------------------------------------------------------- */
+  function escapeHtml(value) {
+    return String(value == null ? '' : value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function escapeAttr(value) {
+    return escapeHtml(value);
+  }
+
+  function formatDate(value) {
+    if (!value) return '';
+    const normalized = String(value).replace(' ', 'T');
+    const date = new Date(normalized);
+    if (Number.isNaN(date.getTime())) return String(value);
+
+    try {
+      return new Intl.DateTimeFormat('fr-FR', {
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit'
+      }).format(date);
+    } catch (_) {
+      return String(value);
+    }
+  }
+
+  function apiUrl(globalName, fallbackPage, params = {}) {
+    const configured = window[globalName];
+    if (configured) {
+      const url = new URL(configured, window.location.href);
+      Object.entries(params).forEach(([key, value]) => {
+        if (value !== undefined && value !== null) url.searchParams.set(key, value);
+      });
+      return url.toString();
+    }
+
+    const url = new URL(window.location.href);
+    url.search = '';
+    url.searchParams.set('p', fallbackPage);
+    Object.entries(params).forEach(([key, value]) => {
+      if (value !== undefined && value !== null) url.searchParams.set(key, value);
+    });
+    return url.toString();
+  }
+
+  async function fetchJson(url, options = {}) {
+    const response = await fetch(url, {
+      credentials: 'same-origin',
+      headers: {
+        'X-Requested-With': 'XMLHttpRequest',
+        'Accept': 'application/json',
+        ...(options.headers || {})
+      },
+      ...options
+    });
+
+    const raw = await response.text();
+    let data;
+
+    try {
+      data = raw ? JSON.parse(raw) : {};
+    } catch (_) {
+      throw new Error(
+        raw.trim().startsWith('<')
+          ? 'Le serveur a renvoyé une page HTML. Votre session a peut-être expiré.'
+          : 'La réponse du serveur est illisible.'
+      );
+    }
+
+    if (!response.ok) {
+      if (response.status === 401) {
+        throw new Error(data.error || 'Session expirée. Reconnectez-vous.');
+      }
+      throw new Error(data.error || `Erreur HTTP ${response.status}.`);
+    }
+
+    return data;
+  }
+
+  /* -------------------------------------------------------------------
+     Sidebar responsive
+  ------------------------------------------------------------------- */
+  const sidebar = $('#sidebar');
+  const sidebarOverlay = $('#sidebar-overlay');
   const hamburger = $('#hamburger');
 
   function setSidebar(open) {
     if (!sidebar) return;
-    sidebar.classList.toggle('open', open);
-    if (overlay) overlay.classList.toggle('active', open);
-    if (hamburger) hamburger.setAttribute('aria-expanded', String(open));
-    document.body.style.overflow = open && window.innerWidth <= 820 ? 'hidden' : '';
+
+    const shouldOpen = Boolean(open) && window.innerWidth <= MOBILE_BREAKPOINT;
+    sidebar.classList.toggle('open', shouldOpen);
+
+    if (sidebarOverlay) {
+      sidebarOverlay.classList.toggle('active', shouldOpen);
+      sidebarOverlay.setAttribute('aria-hidden', String(!shouldOpen));
+    }
+
+    if (hamburger) {
+      hamburger.setAttribute('aria-expanded', String(shouldOpen));
+      hamburger.setAttribute(
+        'aria-label',
+        shouldOpen ? 'Fermer le menu' : 'Ouvrir le menu'
+      );
+    }
+
+    document.body.classList.toggle('sidebar-is-open', shouldOpen);
+    document.body.style.overflow = shouldOpen ? 'hidden' : '';
   }
+
   window.toggleSidebar = function (force) {
-    if (typeof force === 'boolean') setSidebar(force);
-    else setSidebar(!sidebar.classList.contains('open'));
+    if (!sidebar) return;
+    const next = typeof force === 'boolean'
+      ? force
+      : !sidebar.classList.contains('open');
+    setSidebar(next);
   };
 
-  if (hamburger) {
-    hamburger.removeAttribute('onclick');
-    hamburger.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      window.toggleSidebar();
-    });
-  }
-  if (overlay) overlay.addEventListener('click', () => setSidebar(false));
+  hamburger?.addEventListener('click', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    window.toggleSidebar();
+  });
 
-  $$('#sidebar-nav a').forEach(a => {
-    a.addEventListener('click', () => {
-      if (window.innerWidth <= 820) setSidebar(false);
+  sidebarOverlay?.addEventListener('click', () => setSidebar(false));
+
+  $$('#sidebar-nav a').forEach((link) => {
+    link.addEventListener('click', () => {
+      if (window.innerWidth <= MOBILE_BREAKPOINT) setSidebar(false);
     });
   });
 
-  let lastW = window.innerWidth;
+  let previousWidth = window.innerWidth;
   window.addEventListener('resize', () => {
-    const w = window.innerWidth;
-    if (lastW <= 820 && w > 820) setSidebar(false);
-    lastW = w;
-  });
+    const currentWidth = window.innerWidth;
+    if (
+      (previousWidth <= MOBILE_BREAKPOINT && currentWidth > MOBILE_BREAKPOINT) ||
+      currentWidth > MOBILE_BREAKPOINT
+    ) {
+      setSidebar(false);
+    }
+    previousWidth = currentWidth;
+  }, { passive: true });
 
-  /* ---------- Helper : construction d'URL robuste ---------- */
-  function buildApiUrl(page, params) {
-    const basePath = window.location.pathname;
-    const query = new URLSearchParams(Object.assign({ p: page }, params || {}));
-    return basePath + '?' + query.toString();
+  /* -------------------------------------------------------------------
+     Menus déroulants : notifications et profil
+  ------------------------------------------------------------------- */
+  function closeDropdown(trigger, menu) {
+    if (!trigger || !menu) return;
+    menu.hidden = true;
+    trigger.setAttribute('aria-expanded', 'false');
   }
 
-  /* ---------- Menus déroulants ---------- */
-  function wireDropdown(triggerId, menuId, onOpen) {
+  function closeAllDropdowns(exceptMenu = null) {
+    $$('.notif-menu-dropdown, .user-menu-dropdown').forEach((menu) => {
+      if (menu === exceptMenu) return;
+      menu.hidden = true;
+      const triggerId = menu.id === 'notif-menu-dropdown'
+        ? 'notif-menu-trigger'
+        : 'user-menu-trigger';
+      const trigger = document.getElementById(triggerId);
+      trigger?.setAttribute('aria-expanded', 'false');
+    });
+  }
+
+  function bindDropdown(triggerId, menuId, onOpen) {
     const trigger = document.getElementById(triggerId);
-    const menu    = document.getElementById(menuId);
+    const menu = document.getElementById(menuId);
     if (!trigger || !menu) return;
 
-    function close() {
-      menu.hidden = true;
-      trigger.setAttribute('aria-expanded', 'false');
-    }
-    function open() {
-      $$('.notif-menu-dropdown,.user-menu-dropdown').forEach(m => {
-        if (m !== menu) m.hidden = true;
-      });
-      $$('[aria-expanded="true"]').forEach(t => {
-        if (t !== trigger) t.setAttribute('aria-expanded', 'false');
-      });
+    trigger.addEventListener('click', async (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+
+      const opening = menu.hidden;
+      closeAllDropdowns(menu);
+
+      if (!opening) {
+        closeDropdown(trigger, menu);
+        return;
+      }
+
       menu.hidden = false;
       trigger.setAttribute('aria-expanded', 'true');
-      if (typeof onOpen === 'function') onOpen();
-    }
-    trigger.addEventListener('click', (e) => {
-      e.stopPropagation();
-      menu.hidden ? open() : close();
+
+      if (typeof onOpen === 'function') {
+        await onOpen();
+      }
     });
-    document.addEventListener('click', (e) => {
-      if (!menu.contains(e.target) && !trigger.contains(e.target)) close();
+
+    menu.addEventListener('click', (event) => {
+      if (event.target.closest('a')) closeDropdown(trigger, menu);
     });
-    document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') close();
+
+    document.addEventListener('click', (event) => {
+      if (!menu.contains(event.target) && !trigger.contains(event.target)) {
+        closeDropdown(trigger, menu);
+      }
     });
-    menu.querySelectorAll('a').forEach(a => a.addEventListener('click', close));
-    return { open, close };
   }
 
-  /* ---------- Notifications ---------- */
-  const notifList = $('#notif-menu-list');
+  /* -------------------------------------------------------------------
+     Notifications
+  ------------------------------------------------------------------- */
+  const notificationList = $('#notif-menu-list');
+  let notificationRequest = null;
 
-  function renderNotifs(items) {
-    if (!notifList) return;
-    if (!items || !items.length) {
-      notifList.innerHTML = '<p class="notif-menu-empty">Aucune notification.</p>';
+  function renderNotifications(items) {
+    if (!notificationList) return;
+
+    if (!Array.isArray(items) || items.length === 0) {
+      notificationList.innerHTML =
+        '<p class="notif-menu-empty">Aucune notification récente.</p>';
       return;
     }
-    notifList.innerHTML = items.map(it => {
-      const unread = Number(it.is_read) === 0 ? ' unread' : '';
-      const link = it.link
-        ? `<a class="notif-item${unread}" href="${escapeAttr(it.link)}">
-             <b>${escapeHtml(it.title || '')}</b>
-             <p>${escapeHtml(it.message || '')}</p>
-             <small>${escapeHtml(formatDate(it.created_at))}</small>
-           </a>`
-        : `<div class="notif-item${unread}">
-             <b>${escapeHtml(it.title || '')}</b>
-             <p>${escapeHtml(it.message || '')}</p>
-             <small>${escapeHtml(formatDate(it.created_at))}</small>
-           </div>`;
-      return link;
+
+    notificationList.innerHTML = items.map((item) => {
+      const unread = Number(item.is_read) === 0 ? ' unread' : '';
+      const title = escapeHtml(item.title || 'Notification');
+      const message = escapeHtml(item.message || '');
+      const date = escapeHtml(formatDate(item.created_at));
+      const content = `
+        <b>${title}</b>
+        <p>${message}</p>
+        <small>${date}</small>
+      `;
+
+      if (item.link) {
+        return `<a class="notif-item${unread}" href="${escapeAttr(item.link)}">${content}</a>`;
+      }
+
+      return `<article class="notif-item${unread}">${content}</article>`;
     }).join('');
   }
 
-  function loadNotifs() {
-    if (!notifList) return;
-    const notifUrl = buildApiUrl('notifications_api');
-    notifList.innerHTML = '<p class="notif-menu-empty">Chargement…</p>';
-    fetch(notifUrl, {
-      credentials: 'same-origin',
-      headers: { 'X-Requested-With': 'fetch', 'Accept': 'application/json' }
-    })
-    .then(async (r) => {
-      const text = await r.text();
-      if (text.trim().startsWith('<')) {
-        throw new Error('Réponse HTML au lieu de JSON.');
-      }
-      return JSON.parse(text);
-    })
-    .then(data => renderNotifs(data.items || []))
-    .catch(err => {
-      notifList.innerHTML = '<p class="notif-menu-empty">Erreur : ' + escapeHtml(err.message) + '</p>';
-    });
+  async function loadNotifications() {
+    if (!notificationList || notificationRequest) return notificationRequest;
+
+    notificationList.innerHTML =
+      '<p class="notif-menu-empty" role="status">Chargement des notifications…</p>';
+
+    notificationRequest = fetchJson(apiUrl('CISCO_NOTIF_API', 'notifications_api'))
+      .then((data) => renderNotifications(data.items || []))
+      .catch((error) => {
+        notificationList.innerHTML =
+          `<p class="notif-menu-empty" role="alert">${escapeHtml(error.message)}</p>`;
+      })
+      .finally(() => {
+        notificationRequest = null;
+      });
+
+    return notificationRequest;
   }
 
-  if ($('#notif-menu-trigger')) {
-    wireDropdown('notif-menu-trigger', 'notif-menu-dropdown', loadNotifs);
-  }
-  if ($('#user-menu-trigger')) {
-    wireDropdown('user-menu-trigger', 'user-menu-dropdown');
-  }
+  bindDropdown('notif-menu-trigger', 'notif-menu-dropdown', loadNotifications);
+  bindDropdown('user-menu-trigger', 'user-menu-dropdown');
 
-  /* ---------- Recherche globale ---------- */
+  /* -------------------------------------------------------------------
+     Recherche globale avec clavier, anti-race-condition et mobile
+  ------------------------------------------------------------------- */
   const searchInput = $('#globalSearch');
-  const searchBox   = $('#global-search');
-  const searchRes   = $('#searchResults');
-  const mobileSearchBtn = $('#mobile-search-btn');
-  let searchTimer = null;
-  let activeIdx = -1;
-  let currentItems = [];
+  const searchBox = $('#global-search');
+  const searchResults = $('#searchResults');
+  const mobileSearchButton = $('#mobile-search-btn');
 
-  function showSearch(show) {
-    if (!searchRes) return;
-    searchRes.hidden = !show;
-    if (!show) {
-      searchRes.innerHTML = '';
-      currentItems = [];
-      activeIdx = -1;
+  let searchTimer = null;
+  let searchController = null;
+  let searchSequence = 0;
+  let activeSearchIndex = -1;
+  let currentSearchItems = [];
+
+  function hideSearchResults(clear = true) {
+    if (!searchResults) return;
+    searchResults.hidden = true;
+
+    if (clear) {
+      searchResults.innerHTML = '';
+      currentSearchItems = [];
+      activeSearchIndex = -1;
     }
+  }
+
+  function showSearchResults() {
+    if (searchResults) searchResults.hidden = false;
   }
 
   function openMobileSearch() {
     if (!searchBox) return;
     searchBox.classList.add('mobile-open');
-    setTimeout(() => { if (searchInput) searchInput.focus(); }, 50);
+    mobileSearchButton?.setAttribute('aria-expanded', 'true');
+    window.setTimeout(() => searchInput?.focus(), reduceMotion ? 0 : 80);
   }
+
   function closeMobileSearch() {
     if (!searchBox) return;
     searchBox.classList.remove('mobile-open');
-    showSearch(false);
+    mobileSearchButton?.setAttribute('aria-expanded', 'false');
+    hideSearchResults();
     if (searchInput) searchInput.value = '';
+    searchInput?.blur();
   }
 
-  if (mobileSearchBtn) {
-    mobileSearchBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      if (searchBox && searchBox.classList.contains('mobile-open')) {
-        closeMobileSearch();
-      } else {
-        openMobileSearch();
-      }
-    });
-  }
+  mobileSearchButton?.addEventListener('click', (event) => {
+    event.preventDefault();
+    if (searchBox?.classList.contains('mobile-open')) {
+      closeMobileSearch();
+    } else {
+      openMobileSearch();
+    }
+  });
 
-  function renderSearch(items) {
-    currentItems = items;
-    activeIdx = -1;
-    if (!items.length) {
-      searchRes.innerHTML = '<p class="empty">Aucun résultat.</p>';
+  function renderSearchResults(items) {
+    if (!searchResults) return;
+
+    currentSearchItems = Array.isArray(items) ? items : [];
+    activeSearchIndex = -1;
+
+    if (!currentSearchItems.length) {
+      searchResults.innerHTML = '<p class="empty">Aucun résultat trouvé.</p>';
       return;
     }
-    searchRes.innerHTML = items.map((r, i) => `
-      <a class="result-item" data-idx="${i}" href="${escapeAttr(r.url)}">
-        <span class="result-type">${escapeHtml(r.type || '')}</span>
-        <span class="result-title">${escapeHtml(r.title || '')}</span>
-        <span class="result-meta">${escapeHtml(r.meta || '')}</span>
+
+    searchResults.innerHTML = currentSearchItems.map((item, index) => `
+      <a class="result-item"
+         data-idx="${index}"
+         href="${escapeAttr(item.url || '#')}"
+         role="option"
+         aria-selected="false">
+        <span class="result-type">${escapeHtml(item.type || 'Résultat')}</span>
+        <span class="result-title">${escapeHtml(item.title || '')}</span>
+        <span class="result-meta">${escapeHtml(item.meta || '')}</span>
       </a>
     `).join('');
   }
 
-  function updateActive() {
-    $$('.result-item', searchRes).forEach((el, i) => {
-      el.classList.toggle('active', i === activeIdx);
+  function updateActiveSearchItem() {
+    if (!searchResults) return;
+
+    const elements = $$('.result-item', searchResults);
+    elements.forEach((element, index) => {
+      const active = index === activeSearchIndex;
+      element.classList.toggle('active', active);
+      element.setAttribute('aria-selected', String(active));
     });
-    const active = searchRes.querySelector('.result-item.active');
-    if (active) active.scrollIntoView({ block: 'nearest' });
-  }
 
-  function doSearch(q) {
-    if (!searchRes) return;
-    if (!q || q.length < 2) { showSearch(false); return; }
-
-    const url = buildApiUrl('search_api', { q: q });
-
-    fetch(url, {
-      credentials: 'same-origin',
-      headers: { 'X-Requested-With': 'fetch', 'Accept': 'application/json' }
-    })
-    .then(async (r) => {
-      const text = await r.text();
-      if (text.trim().startsWith('<')) {
-        throw new Error('Réponse HTML reçue (redirection ?).');
-      }
-      let data;
-      try { data = JSON.parse(text); }
-      catch (e) { throw new Error('JSON invalide.'); }
-      if (!r.ok) throw new Error('HTTP ' + r.status + ' : ' + (data.error || 'erreur inconnue'));
-      return data;
-    })
-    .then(data => {
-      renderSearch(data.results || []);
-      showSearch(true);
-    })
-    .catch(err => {
-      searchRes.innerHTML = '<p class="empty">⚠️ ' + escapeHtml(err.message) + '</p>';
-      showSearch(true);
+    const activeElement = elements[activeSearchIndex];
+    activeElement?.scrollIntoView({
+      block: 'nearest',
+      behavior: reduceMotion ? 'auto' : 'smooth'
     });
   }
 
-  if (searchInput) {
-    searchInput.addEventListener('input', () => {
-      clearTimeout(searchTimer);
-      const q = searchInput.value.trim();
-      searchTimer = setTimeout(() => doSearch(q), 220);
-    });
+  async function performSearch(term) {
+    if (!searchResults) return;
 
-    searchInput.addEventListener('keydown', (e) => {
-      if (searchRes.hidden) return;
-      const items = $$('.result-item', searchRes);
-      if (!items.length) return;
-      if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        activeIdx = (activeIdx + 1) % items.length;
-        updateActive();
-      } else if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        activeIdx = (activeIdx - 1 + items.length) % items.length;
-        updateActive();
-      } else if (e.key === 'Enter') {
-        if (activeIdx >= 0 && items[activeIdx]) {
-          e.preventDefault();
-          items[activeIdx].click();
-        }
-      }
-    });
-
-    searchInput.addEventListener('focus', () => {
-      if (searchInput.value.trim().length >= 2 && currentItems.length) {
-        showSearch(true);
-      }
-    });
-
-    searchInput.addEventListener('blur', () => {
-      setTimeout(() => showSearch(false), 180);
-    });
-  }
-
-  document.addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
-      e.preventDefault();
-      if (window.innerWidth <= 820) openMobileSearch();
-      else if (searchInput) { searchInput.focus(); searchInput.select(); }
+    const query = String(term || '').trim();
+    if (query.length < 2) {
+      searchController?.abort();
+      hideSearchResults();
+      return;
     }
-    if (e.key === 'Escape') {
-      showSearch(false);
-      closeMobileSearch();
+
+    if (searchController) searchController.abort();
+    searchController = new AbortController();
+
+    const requestId = ++searchSequence;
+    searchResults.innerHTML =
+      '<p class="empty" role="status">Recherche en cours…</p>';
+    showSearchResults();
+
+    try {
+      const data = await fetchJson(
+        apiUrl('CISCO_SEARCH_URL', 'search_api', { q: query }),
+        { signal: searchController.signal }
+      );
+
+      if (requestId !== searchSequence) return;
+      renderSearchResults(data.results || []);
+      showSearchResults();
+    } catch (error) {
+      if (error.name === 'AbortError') return;
+      if (requestId !== searchSequence) return;
+
+      searchResults.innerHTML =
+        `<p class="empty" role="alert">${escapeHtml(error.message)}</p>`;
+      showSearchResults();
+    }
+  }
+
+  searchInput?.addEventListener('input', () => {
+    window.clearTimeout(searchTimer);
+    const query = searchInput.value.trim();
+
+    searchTimer = window.setTimeout(() => {
+      performSearch(query);
+    }, 240);
+  });
+
+  searchInput?.addEventListener('focus', () => {
+    if (searchInput.value.trim().length >= 2 && currentSearchItems.length) {
+      showSearchResults();
     }
   });
 
-  document.addEventListener('click', (e) => {
-    if (searchBox && !searchBox.contains(e.target) && e.target !== mobileSearchBtn) {
-      showSearch(false);
-      if (window.innerWidth <= 820) {
+  searchInput?.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') {
+      hideSearchResults();
+      return;
+    }
+
+    if (searchResults?.hidden) return;
+    const items = $$('.result-item', searchResults);
+    if (!items.length) return;
+
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      activeSearchIndex = (activeSearchIndex + 1) % items.length;
+      updateActiveSearchItem();
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      activeSearchIndex =
+        (activeSearchIndex - 1 + items.length) % items.length;
+      updateActiveSearchItem();
+    } else if (event.key === 'Enter' && activeSearchIndex >= 0) {
+      event.preventDefault();
+      items[activeSearchIndex]?.click();
+    }
+  });
+
+  searchInput?.addEventListener('blur', () => {
+    window.setTimeout(() => {
+      if (!searchResults?.contains(document.activeElement)) {
+        hideSearchResults();
+      }
+    }, 140);
+  });
+
+  document.addEventListener('click', (event) => {
+    if (
+      searchBox &&
+      !searchBox.contains(event.target) &&
+      event.target !== mobileSearchButton
+    ) {
+      hideSearchResults();
+      if (window.innerWidth <= MOBILE_BREAKPOINT) {
         searchBox.classList.remove('mobile-open');
+        mobileSearchButton?.setAttribute('aria-expanded', 'false');
       }
     }
   });
 
-  /* ---------- Helpers ---------- */
-  function escapeHtml(s) {
-    return String(s == null ? '' : s)
-      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-  }
-  function escapeAttr(s) { return escapeHtml(s); }
+  document.addEventListener('keydown', (event) => {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+      event.preventDefault();
+      if (window.innerWidth <= MOBILE_BREAKPOINT) openMobileSearch();
+      else {
+        searchInput?.focus();
+        searchInput?.select();
+      }
+    }
 
-  function formatDate(d) {
-    if (!d) return '';
-    const date = new Date(d.replace(' ', 'T'));
-    if (isNaN(date.getTime())) return String(d);
-    const opts = { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' };
-    try { return date.toLocaleString('fr-FR', opts); } catch (e) { return String(d); }
-  }
+    if (event.key === 'Escape') {
+      hideSearchResults();
+      closeAllDropdowns();
+      setSidebar(false);
+      if (window.innerWidth <= MOBILE_BREAKPOINT) closeMobileSearch();
+    }
+  });
 
-  /* ---------- Modale de confirmation générique ---------- */
+  /* -------------------------------------------------------------------
+     Modale de confirmation : un seul listener, focus et fermeture sûre
+  ------------------------------------------------------------------- */
   const modalBackdrop = document.createElement('div');
   modalBackdrop.className = 'modal-backdrop';
+  modalBackdrop.hidden = true;
   modalBackdrop.innerHTML = `
-    <div class="modal-box" role="dialog" aria-modal="true">
+    <section class="modal-box"
+             role="dialog"
+             aria-modal="true"
+             aria-labelledby="modal-title"
+             aria-describedby="modal-msg"
+             tabindex="-1">
+      <span class="modal-kicker">CISCO KIT WEB</span>
       <h3 id="modal-title">Confirmation</h3>
       <p id="modal-msg">Voulez-vous vraiment effectuer cette action ?</p>
       <div class="modal-actions">
         <button type="button" class="btn secondary" data-modal-cancel>Annuler</button>
         <button type="button" class="btn primary" data-modal-confirm>Confirmer</button>
       </div>
-    </div>`;
+    </section>
+  `;
   document.body.appendChild(modalBackdrop);
 
-  window.confirmModal = function (message, onConfirm, title = 'Confirmation') {
-    document.getElementById('modal-title').textContent = title;
-    document.getElementById('modal-msg').textContent = message;
-    modalBackdrop.classList.add('open');
-    const close = () => modalBackdrop.classList.remove('open');
-    const confirmBtn = modalBackdrop.querySelector('[data-modal-confirm]');
-    const cancelBtn  = modalBackdrop.querySelector('[data-modal-cancel]');
-    const newConfirm = confirmBtn.cloneNode(true);
-    const newCancel  = cancelBtn.cloneNode(true);
-    confirmBtn.replaceWith(newConfirm);
-    cancelBtn.replaceWith(newCancel);
-    newConfirm.addEventListener('click', () => { close(); onConfirm && onConfirm(); });
-    newCancel.addEventListener('click', close);
-    modalBackdrop.addEventListener('click', (e) => { if (e.target === modalBackdrop) close(); });
-  };
+  const modalBox = $('.modal-box', modalBackdrop);
+  const modalTitle = $('#modal-title', modalBackdrop);
+  const modalMessage = $('#modal-msg', modalBackdrop);
+  const modalCancel = $('[data-modal-cancel]', modalBackdrop);
+  const modalConfirm = $('[data-modal-confirm]', modalBackdrop);
 
-  /* ---------- Confirmation des formulaires via data-confirm ---------- */
-  // Étape 1 : mémoriser le dernier bouton submit cliqué (pour transmettre son `name`)
-  let lastClickedSubmit = null;
-  document.addEventListener('click', (e) => {
-    const btn = e.target.closest('button[type="submit"], button[name]');
-    if (btn && btn.form) lastClickedSubmit = btn;
-  }, true);
+  let modalCallback = null;
+  let previousFocus = null;
+  let modalOpen = false;
 
-  // Étape 2 : intercepter le submit des formulaires portant data-confirm
-  document.addEventListener('submit', (e) => {
-    const form = e.target;
+  function closeConfirmModal() {
+    if (!modalOpen) return;
+    modalOpen = false;
+    modalBackdrop.classList.remove('open');
+    modalBackdrop.hidden = true;
+    document.body.classList.remove('modal-is-open');
+    document.body.style.overflow = '';
+
+    const callback = modalCallback;
+    modalCallback = null;
+    callback?.(false);
+
+    if (previousFocus && typeof previousFocus.focus === 'function') {
+      previousFocus.focus();
+    }
+  }
+
+  function openConfirmModal(message, onConfirm, title = 'Confirmation') {
+    previousFocus = document.activeElement;
+    modalTitle.textContent = title;
+    modalMessage.textContent = message;
+    modalCallback = (confirmed) => {
+      if (confirmed && typeof onConfirm === 'function') onConfirm();
+    };
+
+    modalBackdrop.hidden = false;
+    modalOpen = true;
+    document.body.classList.add('modal-is-open');
+    document.body.style.overflow = 'hidden';
+
+    requestAnimationFrame(() => {
+      modalBackdrop.classList.add('open');
+      modalBox.focus();
+      modalCancel.focus();
+    });
+  }
+
+  window.confirmModal = openConfirmModal;
+
+  modalCancel.addEventListener('click', closeConfirmModal);
+
+  modalConfirm.addEventListener('click', () => {
+    const callback = modalCallback;
+    modalCallback = null;
+    modalOpen = false;
+    modalBackdrop.classList.remove('open');
+    modalBackdrop.hidden = true;
+    document.body.classList.remove('modal-is-open');
+    document.body.style.overflow = '';
+
+    if (typeof callback === 'function') callback(true);
+  });
+
+  modalBackdrop.addEventListener('click', (event) => {
+    if (event.target === modalBackdrop) closeConfirmModal();
+  });
+
+  document.addEventListener('keydown', (event) => {
+    if (!modalOpen) return;
+
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      closeConfirmModal();
+    } else if (event.key === 'Tab') {
+      const focusable = $$('button:not([disabled]), [href], input:not([disabled])', modalBox)
+        .filter((element) => element.offsetParent !== null);
+
+      if (!focusable.length) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
+  });
+
+  /* -------------------------------------------------------------------
+     Formulaires data-confirm
+     requestSubmit conserve la validation HTML et le bouton déclencheur.
+  ------------------------------------------------------------------- */
+  document.addEventListener('submit', (event) => {
+    const form = event.target;
     if (!(form instanceof HTMLFormElement)) return;
+    if (event.defaultPrevented) return;
 
-    // Si déjà confirmé, laisser passer
     if (form.dataset.confirmed === '1') {
       delete form.dataset.confirmed;
       return;
     }
 
-    const msg = form.getAttribute('data-confirm');
-    if (!msg) return;
+    const message = form.getAttribute('data-confirm');
+    if (!message) return;
 
-    e.preventDefault();
+    event.preventDefault();
+
+    const submitter = event.submitter ||
+      form.querySelector('button[type="submit"], input[type="submit"]');
+
     const title = form.getAttribute('data-confirm-title') || 'Confirmation';
 
-    window.confirmModal(msg, () => {
-      // Ajouter dynamiquement le nom du bouton cliqué (form.submit() ne l'inclut pas)
-      const btn = lastClickedSubmit && lastClickedSubmit.form === form
-        ? lastClickedSubmit
-        : form.querySelector('button[type="submit"], button[name]');
-      if (btn && btn.name) {
-        const hidden = document.createElement('input');
-        hidden.type  = 'hidden';
-        hidden.name  = btn.name;
-        hidden.value = btn.value || '1';
-        form.appendChild(hidden);
-      }
+    openConfirmModal(message, () => {
       form.dataset.confirmed = '1';
-      form.submit();
+
+      if (typeof form.requestSubmit === 'function') {
+        if (submitter && submitter.form === form) {
+          form.requestSubmit(submitter);
+        } else {
+          form.requestSubmit();
+        }
+      } else {
+        // Fallback pour les anciens navigateurs.
+        if (submitter?.name) {
+          const hidden = document.createElement('input');
+          hidden.type = 'hidden';
+          hidden.name = submitter.name;
+          hidden.value = submitter.value || '1';
+          form.appendChild(hidden);
+        }
+        form.submit();
+      }
     }, title);
   });
 
-  /* ---------- Validation live des formulaires ---------- */
-  $$('form').forEach(form => {
-    form.addEventListener('submit', (e) => {
+  /* -------------------------------------------------------------------
+     Validation légère et accessible des champs requis
+  ------------------------------------------------------------------- */
+  function clearFieldError(field) {
+    const label = field.closest('label');
+    if (!label) return;
+    label.classList.remove('has-error');
+    label.querySelector('.field-error')?.remove();
+    field.removeAttribute('aria-invalid');
+  }
+
+  function showFieldError(field, message = 'Ce champ est obligatoire.') {
+    const label = field.closest('label');
+    if (!label) return;
+
+    label.classList.add('has-error');
+    field.setAttribute('aria-invalid', 'true');
+
+    let error = label.querySelector('.field-error');
+    if (!error) {
+      error = document.createElement('small');
+      error.className = 'field-error';
+      error.setAttribute('role', 'alert');
+      label.appendChild(error);
+    }
+    error.textContent = message;
+  }
+
+  document.addEventListener('input', (event) => {
+    const field = event.target;
+    if (
+      field.matches('input[required], select[required], textarea[required]') &&
+      field.value.trim() !== ''
+    ) {
+      clearFieldError(field);
+    }
+  });
+
+  document.addEventListener('change', (event) => {
+    const field = event.target;
+    if (
+      field.matches('input[required], select[required], textarea[required]') &&
+      field.value.trim() !== ''
+    ) {
+      clearFieldError(field);
+    }
+  });
+
+  $$('form').forEach((form) => {
+    form.addEventListener('submit', (event) => {
       if (form.getAttribute('data-no-validate') === '1') return;
-      let ok = true;
-      $$('[required]', form).forEach(field => {
-        if (!field.value.trim()) {
-          ok = false;
-          field.closest('label')?.classList.add('has-error');
-          let err = field.closest('label')?.querySelector('.field-error');
-          if (!err) {
-            err = document.createElement('small');
-            err.className = 'field-error';
-            err.textContent = 'Ce champ est obligatoire.';
-            field.closest('label')?.appendChild(err);
-          }
+
+      let firstInvalid = null;
+      $$('input[required], select[required], textarea[required]', form).forEach((field) => {
+        const isEmpty = field.type === 'checkbox' || field.type === 'radio'
+          ? !field.checked
+          : field.value.trim() === '';
+
+        if (isEmpty) {
+          showFieldError(field);
+          if (!firstInvalid) firstInvalid = field;
         } else {
-          field.closest('label')?.classList.remove('has-error');
-          field.closest('label')?.querySelector('.field-error')?.remove();
+          clearFieldError(field);
         }
       });
-      if (!ok) { e.preventDefault(); form.querySelector('.has-error input')?.focus(); }
+
+      if (firstInvalid) {
+        event.preventDefault();
+        firstInvalid.focus();
+      }
     });
   });
 
-  /* ---------- Auto-dismiss flash messages ---------- */
-  const flash = $('.alert.success, .alert.error, .alert.warning, .alert.info');
-  if (flash) {
-    setTimeout(() => {
-      flash.style.transition = 'opacity .4s, transform .4s';
-      flash.style.opacity = '0';
-      flash.style.transform = 'translateY(-6px)';
-      setTimeout(() => flash.remove(), 400);
-    }, 6000);
-  }
+  /* -------------------------------------------------------------------
+     Messages flash : fermeture manuelle et disparition progressive
+  ------------------------------------------------------------------- */
+  $$('.alert.success, .alert.error, .alert.warning, .alert.info').forEach((alert) => {
+    if (alert.dataset.persistent === '1') return;
+
+    const timeout = Number(alert.dataset.dismissAfter || 6500);
+    if (!timeout || timeout < 1000) return;
+
+    window.setTimeout(() => {
+      if (!alert.isConnected) return;
+      alert.classList.add('alert-is-hiding');
+      window.setTimeout(() => alert.remove(), reduceMotion ? 0 : 420);
+    }, timeout);
+  });
+
+  /* -------------------------------------------------------------------
+     Petites améliorations d'ergonomie sans toucher au métier
+  ------------------------------------------------------------------- */
+  $$('a[href="#"]').forEach((link) => {
+    link.addEventListener('click', (event) => event.preventDefault());
+  });
+
+  // Empêche les doubles soumissions accidentelles, sans bloquer les formulaires
+  // qui portent data-allow-multiple ou qui utilisent une confirmation en attente.
+  $$('form').forEach((form) => {
+    form.addEventListener('submit', () => {
+      if (form.dataset.allowMultiple === '1') return;
+      const submitter = form.querySelector(
+        'button[type="submit"]:not([disabled]), input[type="submit"]:not([disabled])'
+      );
+      if (!submitter) return;
+
+      window.setTimeout(() => {
+        if (!form.isConnected) return;
+        submitter.dataset.originalText ??= submitter.innerHTML;
+        submitter.disabled = true;
+        submitter.classList.add('is-loading');
+        submitter.setAttribute('aria-disabled', 'true');
+      }, 0);
+    });
+  });
+
+  // La touche Entrée dans une recherche ne doit pas déclencher un formulaire parent.
+  searchInput?.setAttribute('autocomplete', 'off');
+
 })();

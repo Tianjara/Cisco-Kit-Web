@@ -210,6 +210,33 @@ if (!in_array($p, ['login', 'forgot', 'reset'], true)) require_auth();
 $write = can_write();
 $theme = user()['theme'] ?? 'light';
 
+/** Valide une date SQL stricte et refuse les dates futures pour les opérations réelles. */
+function cisco_valid_operation_date($value): bool
+{
+    if (!is_string($value) || !preg_match('/^\d{4}-\d{2}-\d{2}$/', $value)) return false;
+    $date = DateTimeImmutable::createFromFormat('!Y-m-d', $value);
+    $errors = DateTimeImmutable::getLastErrors();
+    if (!$date || ($errors && ($errors['warning_count'] > 0 || $errors['error_count'] > 0))) return false;
+    return $date->format('Y-m-d') === $value && $value <= date('Y-m-d');
+}
+
+/** Accepte uniquement un entier décimal positif ou nul, sans conversion silencieuse. */
+function cisco_valid_quantity($value, bool $allowZero = true): bool
+{
+    if (is_int($value)) return $value >= ($allowZero ? 0 : 1) && $value <= 4294967295;
+    if (!is_string($value) || !preg_match('/^\d+$/', $value)) return false;
+    if (strlen($value) > 10) return false;
+    $number = (int) $value;
+    return $number <= 4294967295 && ($allowZero || $number > 0);
+}
+
+/** Protège les cellules CSV contre l'interprétation comme formule par Excel/LibreOffice. */
+function cisco_csv_safe_value($value): string
+{
+    $value = (string) ($value ?? '');
+    return preg_match('/^[\s]*[=+@\-]/u', $value) ? "'".$value : $value;
+}
+
 /* ================================================================== */
 /* Changement de thème                                                 */
 /* ================================================================== */
@@ -227,6 +254,18 @@ if ($p === 'theme' && $_SERVER['REQUEST_METHOD'] === 'POST') {
 /* ================================================================== */
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && !in_array($p, ['login', 'forgot', 'reset'], true)) {
     verify_csrf();
+
+    if (!$write && !in_array($p, ['profile', 'notifications'], true)) {
+        http_response_code(403);
+        require dirname(__DIR__).'/views/error_403.php';
+        exit;
+    }
+
+    if (in_array($p, ['users', 'import', 'backup'], true) && user()['role'] !== 'admin') {
+        http_response_code(403);
+        require dirname(__DIR__).'/views/error_403.php';
+        exit;
+    }
 
     /* --- Sauvegarde BDD --- */
     if ($p === 'backup' && user()['role'] === 'admin' && isset($_POST['do_backup'])) {
@@ -284,45 +323,61 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !in_array($p, ['login', 'forgot', '
     /* --- Inventaire physique --- */
     if ($p === 'inventory' && isset($_POST['save_inventory'])) {
         try {
-            $date    = $_POST['inventory_date'] ?? date('Y-m-d');
-            $note    = trim($_POST['note'] ?? '');
+            $date = $_POST['inventory_date'] ?? '';
+            $note = trim($_POST['note'] ?? '');
             $entries = $_POST['physical'] ?? [];
-            $kits    = $pdo->query('SELECT id,stock_quantity FROM kits WHERE active=1')->fetchAll(PDO::FETCH_KEY_PAIR);
-            if (!$kits) throw new RuntimeException('Aucun kit actif.');
-
-            /* Garde-fou : refuser un inventaire sans aucune quantité saisie */
-            $hasEntry = false;
-            foreach ($entries as $val) {
-                if ($val !== '' && $val !== null) { $hasEntry = true; break; }
+            if (!cisco_valid_operation_date($date)) {
+                throw new RuntimeException('La date de l’inventaire doit être valide et ne peut pas être dans le futur.');
             }
-            if (!$hasEntry) {
-                throw new RuntimeException('Aucune quantité physique saisie. Renseignez au moins un kit compté.');
-            }
+            if (!is_array($entries)) throw new RuntimeException('Les quantités physiques envoyées sont invalides.');
 
             $pdo->beginTransaction();
+            // Verrouiller les stocks avant de relever les quantités théoriques.
+            $kits = $pdo->query('SELECT id,stock_quantity FROM kits WHERE active=1 ORDER BY id FOR UPDATE')->fetchAll(PDO::FETCH_KEY_PAIR);
+            if (!$kits) throw new RuntimeException('Aucun kit actif.');
+
+            $normalized = [];
+            foreach ($entries as $kitId => $value) {
+                if ($value === '' || $value === null) continue; // champ vide = kit non compté
+                if (!ctype_digit((string) $kitId) || !array_key_exists((int) $kitId, $kits)) {
+                    throw new RuntimeException('Un kit transmis dans l’inventaire est invalide ou inactif.');
+                }
+                if (!cisco_valid_quantity($value, true)) {
+                    throw new RuntimeException('Chaque quantité physique doit être un entier positif ou nul.');
+                }
+                $normalized[(int) $kitId] = (int) $value;
+            }
+            if (!$normalized) throw new RuntimeException('Aucune quantité physique saisie. Renseignez au moins un kit compté.');
+
             $ref = 'INV-'.date('Ymd').'-'.strtoupper(bin2hex(random_bytes(2)));
             $pdo->prepare('INSERT INTO inventories(reference,inventory_date,note,created_by) VALUES(?,?,?,?)')
                 ->execute([$ref, $date, $note, user()['id']]);
             $invId = (int) $pdo->lastInsertId();
+            $insertItem = $pdo->prepare('INSERT INTO inventory_items(inventory_id,kit_id,theoretical_qty,physical_qty,diff) VALUES(?,?,?,?,?)');
+            $updateStock = $pdo->prepare('UPDATE kits SET stock_quantity=? WHERE id=?');
+            $insertMovement = $pdo->prepare('INSERT INTO stock_movements(kit_id,movement_type,quantity,movement_date,reference,note,user_id) VALUES(?,?,?,?,?,?,?)');
 
-            $count = 0;
-            foreach ($kits as $kitId => $theo) {
-                if (!isset($entries[$kitId]) || $entries[$kitId] === '') continue;
-                $phys = (int) $entries[$kitId];
-                $diff = $phys - (int) $theo;
-                $pdo->prepare('INSERT INTO inventory_items(inventory_id,kit_id,theoretical_qty,physical_qty,diff) VALUES(?,?,?,?,?)')
-                    ->execute([$invId, $kitId, (int) $theo, $phys, $diff]);
+            foreach ($normalized as $kitId => $physicalQty) {
+                $theoreticalQty = (int) $kits[$kitId];
+                $diff = $physicalQty - $theoreticalQty;
+                $insertItem->execute([$invId, $kitId, $theoreticalQty, $physicalQty, $diff]);
                 if ($diff !== 0) {
-                    $pdo->prepare('UPDATE kits SET stock_quantity=stock_quantity+? WHERE id=?')
-                        ->execute([$diff, $kitId]);
-                    $pdo->prepare("INSERT INTO stock_movements(kit_id,movement_type,quantity,movement_date,reference,note,user_id) VALUES(?,?,?,?,?,?,?)")
-                        ->execute([$kitId, $diff > 0 ? 'ENTREE' : 'SORTIE', abs($diff), $date, $ref, 'Ajustement inventaire '.$ref, user()['id']]);
+                    // Affectation directe à la quantité physique : évite les calculs sur colonne UNSIGNED.
+                    $updateStock->execute([$physicalQty, $kitId]);
+                    $insertMovement->execute([
+                        $kitId,
+                        $diff > 0 ? 'ENTREE' : 'SORTIE',
+                        abs($diff),
+                        $date,
+                        $ref,
+                        'Ajustement inventaire '.$ref.' (écart '.($diff > 0 ? '+' : '').$diff.')',
+                        user()['id'],
+                    ]);
                 }
-                $count++;
             }
             $pdo->commit();
-            log_action($pdo, 'INVENTAIRE', 'inventaire', $invId, $ref.' ('.$count.' lignes)');
-            flash('success', "Inventaire $ref enregistré ($count lignes).");
+            log_action($pdo, 'INVENTAIRE', 'inventaire', $invId, $ref.' ('.count($normalized).' lignes)');
+            flash('success', 'Inventaire '.$ref.' enregistré ('.count($normalized).' lignes).');
             redirect('inventory');
         } catch (Throwable $e) {
             if ($pdo->inTransaction()) $pdo->rollBack();
@@ -346,7 +401,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !in_array($p, ['login', 'forgot', '
             $pdo->beginTransaction();
             while (($row = fgetcsv($fh, 0, $sep)) !== false) {
                 $row = array_map('trim', $row);
-                if (count($row) < 3 || $row[0] === '') { $skip++; continue; }
+                if (count($row) < 3 || $row[0] === '' || ($row[1] ?? '') === '' || ($row[2] ?? '') === '') { $skip++; continue; }
                 try {
                     $stmt->execute([$row[0], $row[1] ?? '', $row[2] ?? '', $row[3] ?? '', $row[4] ?? '', $row[5] ?? '', $row[6] ?? '', $row[7] ?? '']);
                     $ins++;
@@ -369,6 +424,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !in_array($p, ['login', 'forgot', '
         try {
             if (empty($_FILES['csv_file']['tmp_name'])) throw new RuntimeException('Fichier requis.');
             $fh = fopen($_FILES['csv_file']['tmp_name'], 'r');
+            if (!$fh) throw new RuntimeException('Lecture impossible.');
             $first = fgets($fh); rewind($fh);
             $sep = (strpos((string) $first, ';') !== false) ? ';' : ',';
             fgetcsv($fh, 0, $sep);
@@ -377,9 +433,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !in_array($p, ['login', 'forgot', '
             $pdo->beginTransaction();
             while (($row = fgetcsv($fh, 0, $sep)) !== false) {
                 $row = array_map('trim', $row);
-                if (count($row) < 2 || $row[0] === '') { $skip++; continue; }
+                if (count($row) < 2 || $row[0] === '' || ($row[1] ?? '') === '') { $skip++; continue; }
+                $minimum = $row[4] ?? '5';
+                if (!cisco_valid_quantity($minimum, true)) { $skip++; continue; }
                 try {
-                    $stmt->execute([$row[0], $row[1], $row[2] ?? '', $row[3] ?? 'kit', (int) ($row[4] ?? 5)]);
+                    $stmt->execute([$row[0], $row[1], $row[2] ?? '', ($row[3] ?? '') !== '' ? $row[3] : 'kit', (int) $minimum]);
                     $ins++;
                 } catch (Throwable $e) { $skip++; }
             }
@@ -393,12 +451,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !in_array($p, ['login', 'forgot', '
             flash('error', 'Import échoué : '.$e->getMessage());
             redirect('import');
         }
-    }
-
-    if (!$write && !in_array($p, ['profile', 'notifications'], true)) {
-        http_response_code(403);
-        require dirname(__DIR__).'/views/error_403.php';
-        exit;
     }
 
     try {
@@ -478,8 +530,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !in_array($p, ['login', 'forgot', '
         }
 
         if ($p === 'kits' && isset($_POST['save_kit'])) {
-            $id    = (int) ($_POST['id'] ?? 0);
-            $d     = [trim($_POST['reference']), trim($_POST['name']), trim($_POST['description'] ?? ''), trim($_POST['unit'] ?: 'kit'), (int) $_POST['min_quantity']];
+            $id = (int) ($_POST['id'] ?? 0);
+            $reference = trim($_POST['reference'] ?? '');
+            $name = trim($_POST['name'] ?? '');
+            $minimumRaw = $_POST['min_quantity'] ?? '';
+            if ($reference === '' || $name === '') throw new RuntimeException('La référence et la désignation sont obligatoires.');
+            if (!cisco_valid_quantity($minimumRaw, true)) throw new RuntimeException('Le seuil minimal doit être un entier positif ou nul.');
+            $d = [$reference, $name, trim($_POST['description'] ?? ''), trim($_POST['unit'] ?? 'kit') ?: 'kit', (int) $minimumRaw];
             $image = upload_image($_FILES['kit_image'] ?? [], 'kits');
             if ($id) {
                 $sql  = 'UPDATE kits SET reference=?,name=?,description=?,unit=?,min_quantity=?';
@@ -518,16 +575,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !in_array($p, ['login', 'forgot', '
         }
 
         if ($p === 'stock' && isset($_POST['stock_entry'])) {
-            $kit = (int) $_POST['kit_id'];
-            $qty = (int) $_POST['quantity'];
-            if ($qty < 1) throw new RuntimeException('La quantité doit être positive.');
+            $kit = filter_var($_POST['kit_id'] ?? null, FILTER_VALIDATE_INT);
+            $qtyRaw = $_POST['quantity'] ?? '';
+            $date = $_POST['movement_date'] ?? '';
+            if (!$kit || !cisco_valid_quantity($qtyRaw, false)) throw new RuntimeException('Sélectionnez un kit et saisissez une quantité entière positive valide.');
+            if (!cisco_valid_operation_date($date)) throw new RuntimeException('La date de réception doit être valide et ne peut pas être dans le futur.');
+            $qty = (int) $qtyRaw;
             $pdo->beginTransaction();
-            $q = $pdo->prepare('SELECT id FROM kits WHERE id=? AND active=1 FOR UPDATE');
+            $q = $pdo->prepare('SELECT id,stock_quantity FROM kits WHERE id=? AND active=1 FOR UPDATE');
             $q->execute([$kit]);
-            if (!$q->fetch()) throw new RuntimeException('Kit introuvable.');
+            $kitRow = $q->fetch();
+            if (!$kitRow) throw new RuntimeException('Kit introuvable ou inactif.');
+            if ((int) $kitRow['stock_quantity'] + $qty > 4294967295) throw new RuntimeException('Le stock dépasserait la capacité maximale autorisée.');
             $pdo->prepare('UPDATE kits SET stock_quantity=stock_quantity+? WHERE id=?')->execute([$qty, $kit]);
             $pdo->prepare("INSERT INTO stock_movements(kit_id,movement_type,quantity,movement_date,reference,note,user_id) VALUES(?,'ENTREE',?,?,?,?,?)")
-                ->execute([$kit, $qty, $_POST['movement_date'], trim($_POST['reference'] ?? ''), trim($_POST['note'] ?? ''), user()['id']]);
+                ->execute([$kit, $qty, $date, trim($_POST['reference'] ?? ''), trim($_POST['note'] ?? ''), user()['id']]);
             $pdo->commit();
             log_action($pdo, 'ENTRÉE STOCK', 'kit', $kit, 'Quantité : '.$qty);
             if (function_exists('audit')) audit($pdo, 'STOCK_ENTRY', 'kit', $kit, ['qty' => $qty]);
@@ -542,48 +604,61 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !in_array($p, ['login', 'forgot', '
         }
 
         if ($p === 'distributions' && isset($_POST['save_distribution'])) {
-            $school = (int) $_POST['school_id'];
-            $date   = $_POST['distribution_date'];
-            $items  = $_POST['items'] ?? [];
-            $valid  = [];
-            foreach ($items as $kit => $qty) {
-                $qty = (int) $qty;
-                if ($qty > 0) $valid[(int) $kit] = $qty;
+            $school = filter_var($_POST['school_id'] ?? null, FILTER_VALIDATE_INT);
+            $date = $_POST['distribution_date'] ?? '';
+            $items = $_POST['items'] ?? [];
+            if (!$school) throw new RuntimeException('Sélectionnez un établissement valide.');
+            if (!cisco_valid_operation_date($date)) throw new RuntimeException('La date de distribution doit être valide et ne peut pas être dans le futur.');
+            if (!is_array($items)) throw new RuntimeException('La liste des quantités est invalide.');
+            $valid = [];
+            foreach ($items as $kitId => $qtyRaw) {
+                if (!ctype_digit((string) $kitId) || (int) $kitId < 1 || !cisco_valid_quantity($qtyRaw, true)) {
+                    throw new RuntimeException('Une quantité ou un type de kit transmis est invalide.');
+                }
+                $qty = (int) $qtyRaw;
+                if ($qty > 0) $valid[(int) $kitId] = $qty;
             }
-            if (!$valid) throw new RuntimeException('Ajoutez au moins un kit avec une quantité valide.');
+            if (!$valid) throw new RuntimeException('Ajoutez au moins un kit avec une quantité positive.');
+            ksort($valid, SORT_NUMERIC);
+
             $pdo->beginTransaction();
             $q = $pdo->prepare('SELECT id FROM schools WHERE id=? AND active=1');
             $q->execute([$school]);
-            if (!$q->fetch()) throw new RuntimeException('Établissement invalide.');
-            foreach ($valid as $kit => $qty) {
+            if (!$q->fetch()) throw new RuntimeException('Établissement invalide ou inactif.');
+
+            // Verrouiller chaque kit puis contrôler le stock avant toute écriture.
+            $lockedKits = [];
+            foreach ($valid as $kitId => $qty) {
                 $q = $pdo->prepare('SELECT id,name,stock_quantity FROM kits WHERE id=? AND active=1 FOR UPDATE');
-                $q->execute([$kit]);
-                $k = $q->fetch();
-                if (!$k) throw new RuntimeException('Un type de kit est invalide.');
-                if ((int) $k['stock_quantity'] < $qty) throw new RuntimeException('Stock insuffisant pour : '.$k['name']);
+                $q->execute([$kitId]);
+                $kitRow = $q->fetch();
+                if (!$kitRow) throw new RuntimeException('Un type de kit est invalide ou inactif.');
+                if ((int) $kitRow['stock_quantity'] < $qty) throw new RuntimeException('Stock insuffisant pour : '.$kitRow['name']);
+                $lockedKits[$kitId] = $kitRow;
             }
+
             $ref = 'DIST-'.date('Ymd').'-'.strtoupper(bin2hex(random_bytes(2)));
             $pdo->prepare('INSERT INTO distributions(reference,school_id,distribution_date,note,created_by) VALUES(?,?,?,?,?)')
                 ->execute([$ref, $school, $date, trim($_POST['note'] ?? ''), user()['id']]);
             $dist = (int) $pdo->lastInsertId();
-            foreach ($valid as $kit => $qty) {
-                $pdo->prepare('INSERT INTO distribution_items(distribution_id,kit_id,quantity) VALUES(?,?,?)')
-                    ->execute([$dist, $kit, $qty]);
-                $pdo->prepare('UPDATE kits SET stock_quantity=stock_quantity-? WHERE id=?')
-                    ->execute([$qty, $kit]);
-                $pdo->prepare("INSERT INTO stock_movements(kit_id,movement_type,quantity,movement_date,reference,note,user_id) VALUES(?,'SORTIE',?,?,?,?,?)")
-                    ->execute([$kit, $qty, $date, $ref, 'Distribution vers établissement #'.$school, user()['id']]);
+            $insertItem = $pdo->prepare('INSERT INTO distribution_items(distribution_id,kit_id,quantity) VALUES(?,?,?)');
+            $updateStock = $pdo->prepare('UPDATE kits SET stock_quantity=stock_quantity-? WHERE id=?');
+            $insertMovement = $pdo->prepare("INSERT INTO stock_movements(kit_id,movement_type,quantity,movement_date,reference,note,user_id) VALUES(?,'SORTIE',?,?,?,?,?)");
+            foreach ($valid as $kitId => $qty) {
+                $insertItem->execute([$dist, $kitId, $qty]);
+                $updateStock->execute([$qty, $kitId]);
+                $insertMovement->execute([$kitId, $qty, $date, $ref, 'Distribution vers établissement #'.$school, user()['id']]);
             }
             $pdo->commit();
             log_action($pdo, 'DISTRIBUTION', 'distribution', $dist, $ref);
             if (function_exists('audit')) audit($pdo, 'DISTRIBUTION', 'distribution', $dist, ['ref' => $ref, 'items' => $valid]);
             notify_users($pdo, 'Nouvelle distribution', 'La distribution '.$ref.' a été enregistrée.', url('distribution_detail', ['id' => $dist]));
-            foreach ($valid as $kit => $qty) {
+            foreach ($valid as $kitId => $qty) {
                 $check = $pdo->prepare('SELECT name,stock_quantity,min_quantity FROM kits WHERE id=?');
-                $check->execute([$kit]);
-                $ki = $check->fetch();
-                if ($ki && (int) $ki['stock_quantity'] <= (int) $ki['min_quantity']) {
-                    notify_users($pdo, 'Stock faible après distribution', $ki['name'].' : '.$ki['stock_quantity'].' unité(s) restante(s).', url('kits', ['edit' => $kit]));
+                $check->execute([$kitId]);
+                $kitInfo = $check->fetch();
+                if ($kitInfo && (int) $kitInfo['stock_quantity'] <= (int) $kitInfo['min_quantity']) {
+                    notify_users($pdo, 'Stock faible après distribution', $kitInfo['name'].' : '.$kitInfo['stock_quantity'].' unité(s) restante(s).', url('kits', ['edit' => $kitId]));
                 }
             }
             flash('success', 'Distribution '.$ref.' enregistrée et stock mis à jour.');
@@ -591,13 +666,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !in_array($p, ['login', 'forgot', '
         }
 
         if ($p === 'users' && isset($_POST['save_user'])) {
+            if (user()['role'] !== 'admin') throw new RuntimeException('Accès réservé à un administrateur.');
             $id       = (int) ($_POST['id'] ?? 0);
-            $name     = trim($_POST['name']);
-            $username = trim($_POST['username']);
-            $role     = $_POST['role'];
+            $name     = trim($_POST['name'] ?? '');
+            $username = trim($_POST['username'] ?? '');
+            $role     = $_POST['role'] ?? '';
+            $password = $_POST['password'] ?? '';
+            if ($name === '' || $username === '') throw new RuntimeException('Le nom et le nom d’utilisateur sont obligatoires.');
             if (!in_array($role, ['admin', 'gestionnaire', 'consultation'], true)) throw new RuntimeException('Rôle invalide.');
             if ($id) {
-                if ($_POST['password'] !== '') {
+                if ($password !== '' && strlen($password) < 10) throw new RuntimeException('Le mot de passe doit contenir au moins 10 caractères.');
+                if ($id === (int) user()['id'] && $role !== 'admin') throw new RuntimeException('Vous ne pouvez pas retirer votre propre rôle administrateur.');
+                $currentUserQuery = $pdo->prepare('SELECT role,active FROM users WHERE id=? LIMIT 1');
+                $currentUserQuery->execute([$id]);
+                $currentUserRow = $currentUserQuery->fetch();
+                if (!$currentUserRow) throw new RuntimeException('Utilisateur introuvable.');
+                if ($currentUserRow['role'] === 'admin' && (int) $currentUserRow['active'] === 1 && $role !== 'admin') {
+                    $activeAdmins = (int) $pdo->query("SELECT COUNT(*) FROM users WHERE role='admin' AND active=1")->fetchColumn();
+                    if ($activeAdmins <= 1) throw new RuntimeException('Impossible de retirer le rôle du dernier administrateur actif.');
+                }
+                if ($password !== '') {
                     $q = $pdo->prepare('UPDATE users SET name=?,username=?,role=?,password=? WHERE id=?');
                     $q->execute([$name, $username, $role, password_hash($_POST['password'], PASSWORD_DEFAULT), $id]);
                 } else {
@@ -606,9 +694,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !in_array($p, ['login', 'forgot', '
                 }
                 if (function_exists('audit')) audit($pdo, 'UPDATE_USER', 'user', $id, ['role' => $role]);
             } else {
-                if (strlen($_POST['password']) < 10) throw new RuntimeException('Le mot de passe doit contenir au moins 10 caractères.');
+                if (strlen($password) < 10) throw new RuntimeException('Le mot de passe doit contenir au moins 10 caractères.');
                 $q = $pdo->prepare('INSERT INTO users(name,username,password,role) VALUES(?,?,?,?)');
-                $q->execute([$name, $username, password_hash($_POST['password'], PASSWORD_DEFAULT), $role]);
+                $q->execute([$name, $username, password_hash($password, PASSWORD_DEFAULT), $role]);
                 if (function_exists('audit')) audit($pdo, 'CREATE_USER', 'user', (int)$pdo->lastInsertId(), ['username' => $username]);
             }
             flash('success', 'Utilisateur enregistré.');
@@ -661,7 +749,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !in_array($p, ['login', 'forgot', '
 if ($p === 'export') {
     require_auth();
     $from = $_GET['from'] ?? '';
-    $to   = $_GET['to'] ?? '';
+    $to   = $_GET['to'] ?? date('Y-m-d');
+    if ($from !== '' && !cisco_valid_operation_date($from)) { http_response_code(400); exit('Date de début invalide.'); }
+    if ($to !== '' && !cisco_valid_operation_date($to)) { http_response_code(400); exit('Date de fin invalide.'); }
+    if ($from !== '' && $to !== '' && $from > $to) { http_response_code(400); exit('La date de début doit précéder la date de fin.'); }
     $sql  = "SELECT d.reference,d.distribution_date,s.code school_code,s.name school_name,k.reference kit_reference,k.name kit_name,di.quantity,u.name agent
              FROM distribution_items di
              JOIN distributions d ON d.id=di.distribution_id
@@ -680,7 +771,7 @@ if ($p === 'export') {
     echo "\xEF\xBB\xBF";
     $out = fopen('php://output', 'w');
     fputcsv($out, ['Référence', 'Date', 'Code établissement', 'Établissement', 'Réf. kit', 'Kit', 'Quantité', 'Agent'], ';');
-    while ($r = $q->fetch()) fputcsv($out, $r, ';');
+    while ($r = $q->fetch(PDO::FETCH_ASSOC)) fputcsv($out, array_map('cisco_csv_safe_value', $r), ';');
     fclose($out);
     exit;
 }
@@ -972,7 +1063,7 @@ $unreadCount = user() ? unread_notifications_count($pdo) : 0;
                     </button>
                     <div class="global-search" id="global-search">
                         <span class="global-search-icon"><?= svg_icon('search') ?></span>
-                        <input id="globalSearch" type="search" class="global-search-input" placeholder="Rechercher… (Ctrl + K)" autocomplete="off" aria-label="Recherche globale">
+                        <input id="globalSearch" type="search" class="global-search-input" placeholder="Rechercher… " autocomplete="off" aria-label="Recherche globale">
                         <span class="global-search-shortcut">Ctrl+K</span>
                         <div id="searchResults" class="search-results" hidden></div>
                     </div>
@@ -1042,21 +1133,29 @@ if ($p === 'dashboard') {
         'schools'       => (int) $pdo->query('SELECT COUNT(*) FROM schools WHERE active=1')->fetchColumn(),
         'kits'          => (int) $pdo->query('SELECT COUNT(*) FROM kits WHERE active=1')->fetchColumn(),
         'stock'         => (int) $pdo->query('SELECT COALESCE(SUM(stock_quantity),0) FROM kits WHERE active=1')->fetchColumn(),
-        'distributions' => (int) $pdo->query('SELECT COUNT(*) FROM distributions')->fetchColumn(),
-        'distributed'   => (int) $pdo->query('SELECT COALESCE(SUM(quantity),0) FROM distribution_items')->fetchColumn(),
+        'distributions' => (int) $pdo->query('SELECT COUNT(DISTINCT d.id) FROM distributions d INNER JOIN distribution_items di ON di.distribution_id=d.id WHERE d.distribution_date<=CURDATE()')->fetchColumn(),
+        'future_distributions' => (int) $pdo->query('SELECT COUNT(DISTINCT d.id) FROM distributions d INNER JOIN distribution_items di ON di.distribution_id=d.id WHERE d.distribution_date>CURDATE()')->fetchColumn(),
+        'distributed'   => (int) $pdo->query('SELECT COALESCE(SUM(di.quantity),0) FROM distributions d INNER JOIN distribution_items di ON di.distribution_id=d.id WHERE d.distribution_date<=CURDATE()')->fetchColumn(),
         'low_count'     => (int) $pdo->query('SELECT COUNT(*) FROM kits WHERE active=1 AND stock_quantity<=min_quantity')->fetchColumn(),
     ];
     $low    = $pdo->query('SELECT * FROM kits WHERE active=1 AND stock_quantity<=min_quantity ORDER BY stock_quantity ASC LIMIT 6')->fetchAll();
-    $recent = $pdo->query('SELECT d.*,s.name school,u.name agent,(SELECT SUM(quantity) FROM distribution_items WHERE distribution_id=d.id) total FROM distributions d JOIN schools s ON s.id=d.school_id JOIN users u ON u.id=d.created_by ORDER BY d.id DESC LIMIT 7')->fetchAll();
+    $recent = $pdo->query('SELECT d.*,s.name school,u.name agent,COALESCE((SELECT SUM(quantity) FROM distribution_items WHERE distribution_id=d.id),0) total FROM distributions d JOIN schools s ON s.id=d.school_id JOIN users u ON u.id=d.created_by ORDER BY d.distribution_date DESC,d.id DESC LIMIT 7')->fetchAll();
     $lastMovements = $pdo->query('SELECT m.*,k.name kit_name,u.name agent FROM stock_movements m JOIN kits k ON k.id=m.kit_id JOIN users u ON u.id=m.user_id ORDER BY m.id DESC LIMIT 5')->fetchAll();
-    $monthly = $pdo->query("SELECT DATE_FORMAT(d.distribution_date, '%Y-%m') AS mois, SUM(di.quantity) AS qty FROM distributions d JOIN distribution_items di ON di.distribution_id = d.id WHERE d.distribution_date >= DATE_SUB(CURDATE(), INTERVAL 6 MONTH) GROUP BY mois ORDER BY mois")->fetchAll();
-    $bySchoolChart = $pdo->query("SELECT s.name, SUM(di.quantity) qty FROM distributions d JOIN distribution_items di ON di.distribution_id = d.id JOIN schools s ON s.id = d.school_id GROUP BY s.id ORDER BY qty DESC LIMIT 5")->fetchAll();
-    $byKitChart = $pdo->query("SELECT k.name, SUM(di.quantity) qty FROM distribution_items di JOIN kits k ON k.id = di.kit_id GROUP BY k.id ORDER BY qty DESC LIMIT 5")->fetchAll();
+    $monthlyRows = $pdo->query("SELECT DATE_FORMAT(d.distribution_date, '%Y-%m') AS mois, SUM(di.quantity) AS qty FROM distributions d JOIN distribution_items di ON di.distribution_id=d.id WHERE d.distribution_date>=DATE_FORMAT(DATE_SUB(CURDATE(), INTERVAL 5 MONTH),'%Y-%m-01') AND d.distribution_date<=CURDATE() GROUP BY mois ORDER BY mois")->fetchAll(PDO::FETCH_KEY_PAIR);
+    $monthly = [];
+    $monthStart = new DateTimeImmutable(date('Y-m-01', strtotime('-5 months')));
+    for ($i = 0; $i < 6; $i++) {
+        $monthKey = $monthStart->modify('+'.$i.' months')->format('Y-m');
+        $monthly[] = ['mois' => $monthKey, 'qty' => (int) ($monthlyRows[$monthKey] ?? 0)];
+    }
+    $bySchoolChart = $pdo->query("SELECT s.name, SUM(di.quantity) qty FROM distributions d JOIN distribution_items di ON di.distribution_id=d.id JOIN schools s ON s.id=d.school_id WHERE d.distribution_date<=CURDATE() GROUP BY s.id,s.name ORDER BY qty DESC LIMIT 5")->fetchAll();
+    $byKitChart = $pdo->query("SELECT k.name, SUM(di.quantity) qty FROM distributions d JOIN distribution_items di ON di.distribution_id=d.id JOIN kits k ON k.id=di.kit_id WHERE d.distribution_date<=CURDATE() GROUP BY k.id,k.name ORDER BY qty DESC LIMIT 5")->fetchAll();
     $cards = [
         ['Établissements',   $stats['schools'],       'school',       'blue'],
         ['Types de kits',    $stats['kits'],          'box',          'violet'],
         ['Kits en stock',    $stats['stock'],         'stock',        'green'],
         ['Distributions',    $stats['distributions'], 'distribution', 'orange'],
+        ['Dates futures',    $stats['future_distributions'], 'calendar', 'orange'],
         ['Kits distribués',  $stats['distributed'],   'trending-up',  'violet'],
         ['Stocks faibles',   $stats['low_count'],     'alert',        'orange'],
     ];
@@ -1084,7 +1183,7 @@ if ($p === 'dashboard') {
     echo '<div class="two-col">';
     echo '<section class="panel"><div class="panel-head"><div><h3>Distributions récentes</h3><p>Dernières opérations enregistrées</p></div><a class="text-link" href="'.url('distributions').'">Tout voir '.svg_icon('arrow-right').'</a></div><div class="table-wrap"><table><thead><tr><th>Référence</th><th>Établissement</th><th>Date</th><th>Quantité</th></tr></thead><tbody>';
     foreach ($recent as $r) {
-        echo '<tr><td data-label="Référence"><b>'.e($r['reference']).'</b></td><td data-label="Établissement">'.e($r['school']).'</td><td data-label="Date">'.e($r['distribution_date']).'</td><td data-label="Quantité">'.money_qty((int) $r['total']).'</td></tr>';
+        echo '<tr><td data-label="Référence"><b>'.e($r['reference']).'</b></td><td data-label="Établissement">'.e($r['school']).'</td><td data-label="Date">'.e($r['distribution_date']).($r['distribution_date'] > date('Y-m-d') ? ' <span class="pill warning">Date future</span>' : '').'</td><td data-label="Quantité">'.money_qty((int) $r['total']).'</td></tr>';
     }
     if (!$recent) echo '<tr><td colspan="4" class="empty">Aucune distribution enregistrée.</td></tr>';
     echo '</tbody></table></div></section>';
@@ -1302,7 +1401,7 @@ elseif ($p === 'stock') {
         foreach ($kits as $k) {
             echo '<option value="'.$k['id'].'">'.e($k['reference'].' — '.$k['name'].' (stock : '.$k['stock_quantity'].')').'</option>';
         }
-        echo '</select></label><label>Quantité reçue<input type="number" name="quantity" min="1" required></label><label>Date de réception<input type="date" name="movement_date" value="'.date('Y-m-d').'" required></label><label>Référence du document<input name="reference" placeholder="Bon de livraison, bordereau…"></label><label>Observation<input name="note"></label><div class="form-actions"><button class="btn primary" name="stock_entry">Valider l’entrée</button></div></form></section>';
+        echo '</select></label><label>Quantité reçue<input type="number" name="quantity" min="1" required></label><label>Date de réception<input type="date" name="movement_date" value="'.date('Y-m-d').'" max="'.date('Y-m-d').'" required></label><label>Référence du document<input name="reference" placeholder="Bon de livraison, bordereau…"></label><label>Observation<input name="note"></label><div class="form-actions"><button class="btn primary" name="stock_entry">Valider l’entrée</button></div></form></section>';
     }
 
     echo '<section class="panel"><div class="panel-head"><div><h3>Historique du stock</h3><p>100 derniers mouvements</p></div></div><div class="table-wrap"><table><thead><tr><th>Date</th><th>Kit</th><th>Type</th><th>Quantité</th><th>Référence</th><th>Agent</th></tr></thead><tbody>';
@@ -1328,7 +1427,7 @@ elseif ($p === 'distributions') {
         foreach ($schools as $s) {
             echo '<option value="'.$s['id'].'">'.e($s['code'].' — '.$s['name']).'</option>';
         }
-        echo '</select></label><label>Date de distribution<input type="date" name="distribution_date" value="'.date('Y-m-d').'" required></label><label>Observation<input name="note"></label></div><h4 class="subheading">Kits à distribuer</h4><div class="kit-picker">';
+        echo '</select></label><label>Date de distribution<input type="date" name="distribution_date" value="'.date('Y-m-d').'" max="'.date('Y-m-d').'" required></label><label>Observation<input name="note"></label></div><h4 class="subheading">Kits à distribuer</h4><div class="kit-picker">';
         foreach ($kits as $k) {
             echo '<label class="kit-line"><span><b>'.e($k['name']).'</b><small>'.e($k['reference']).' · Stock : '.money_qty((int) $k['stock_quantity']).'</small></span><input type="number" name="items['.$k['id'].']" min="0" max="'.(int) $k['stock_quantity'].'" value="0" aria-label="Quantité '.e($k['name']).'"></label>';
         }
@@ -1337,7 +1436,7 @@ elseif ($p === 'distributions') {
 
     echo '<section class="panel"><div class="table-wrap"><table><thead><tr><th>Référence</th><th>Date</th><th>Établissement</th><th>Quantité totale</th><th>Enregistré par</th><th></th></tr></thead><tbody>';
     foreach ($rows as $r) {
-        echo '<tr><td data-label="Référence"><b>'.e($r['reference']).'</b></td><td data-label="Date">'.e($r['distribution_date']).'</td><td data-label="Établissement">'.e($r['school']).'</td><td data-label="Quantité totale">'.money_qty((int) $r['total']).'</td><td data-label="Enregistré par">'.e($r['agent']).'</td><td data-label="" class="actions"><a href="'.url('distribution_detail', ['id' => $r['id']]).'">'.svg_icon('arrow-right').' Détails</a></td></tr>';
+        echo '<tr><td data-label="Référence"><b>'.e($r['reference']).'</b></td><td data-label="Date">'.e($r['distribution_date']).($r['distribution_date'] > date('Y-m-d') ? ' <span class="pill warning">Date future</span>' : '').'</td><td data-label="Établissement">'.e($r['school']).'</td><td data-label="Quantité totale">'.money_qty((int) $r['total']).'</td><td data-label="Enregistré par">'.e($r['agent']).'</td><td data-label="" class="actions"><a href="'.url('distribution_detail', ['id' => $r['id']]).'">'.svg_icon('arrow-right').' Détails</a></td></tr>';
     }
     if (!$rows) echo '<tr><td colspan="6" class="empty">Aucune distribution enregistrée.</td></tr>';
     echo '</tbody></table></div></section>';
@@ -1413,14 +1512,19 @@ elseif ($p === 'distribution_print') {
 /* ================================================================== */
 elseif ($p === 'reports') {
     $from = $_GET['from'] ?? date('Y-01-01');
-    $to   = $_GET['to']   ?? date('Y-m-d');
-    $q = $pdo->prepare('SELECT COUNT(DISTINCT d.id) n,SUM(di.quantity) qty,COUNT(DISTINCT d.school_id) schools FROM distributions d JOIN distribution_items di ON di.distribution_id=d.id WHERE d.distribution_date BETWEEN ? AND ?');
+    $to = $_GET['to'] ?? date('Y-m-d');
+    if (!cisco_valid_operation_date($from) || !cisco_valid_operation_date($to) || $from > $to) {
+        $from = date('Y-01-01');
+        $to = date('Y-m-d');
+        flash('error', 'Période invalide. Les rapports affichent la période du début de l’année à aujourd’hui.');
+    }
+    $q = $pdo->prepare('SELECT COUNT(DISTINCT d.id) n,COALESCE(SUM(di.quantity),0) qty,COUNT(DISTINCT d.school_id) schools FROM distributions d INNER JOIN distribution_items di ON di.distribution_id=d.id WHERE d.distribution_date BETWEEN ? AND ?');
     $q->execute([$from, $to]);
     $sum = $q->fetch();
-    $q = $pdo->prepare('SELECT s.name school,SUM(di.quantity) qty,COUNT(DISTINCT d.id) operations FROM distributions d JOIN schools s ON s.id=d.school_id JOIN distribution_items di ON di.distribution_id=d.id WHERE d.distribution_date BETWEEN ? AND ? GROUP BY s.id ORDER BY qty DESC');
+    $q = $pdo->prepare('SELECT s.name school,SUM(di.quantity) qty,COUNT(DISTINCT d.id) operations FROM distributions d JOIN schools s ON s.id=d.school_id JOIN distribution_items di ON di.distribution_id=d.id WHERE d.distribution_date BETWEEN ? AND ? GROUP BY s.id,s.name ORDER BY qty DESC');
     $q->execute([$from, $to]);
     $bySchool = $q->fetchAll();
-    $q = $pdo->prepare('SELECT k.name kit,SUM(di.quantity) qty FROM distributions d JOIN distribution_items di ON di.distribution_id=d.id JOIN kits k ON k.id=di.kit_id WHERE d.distribution_date BETWEEN ? AND ? GROUP BY k.id ORDER BY qty DESC');
+    $q = $pdo->prepare('SELECT k.name kit,SUM(di.quantity) qty FROM distributions d JOIN distribution_items di ON di.distribution_id=d.id JOIN kits k ON k.id=di.kit_id WHERE d.distribution_date BETWEEN ? AND ? GROUP BY k.id,k.name ORDER BY qty DESC');
     $q->execute([$from, $to]);
     $byKit = $q->fetchAll();
 
@@ -1478,7 +1582,7 @@ elseif ($p === 'notifications') {
 elseif ($p === 'assistant') {
     $low   = $pdo->query('SELECT name,stock_quantity,min_quantity FROM kits WHERE active=1 AND stock_quantity<=min_quantity ORDER BY stock_quantity')->fetchAll();
     $tot   = (int) $pdo->query('SELECT COALESCE(SUM(stock_quantity),0) FROM kits WHERE active=1')->fetchColumn();
-    $month = (int) $pdo->query("SELECT COALESCE(SUM(quantity),0) FROM distribution_items di JOIN distributions d ON d.id=di.distribution_id WHERE YEAR(d.distribution_date)=YEAR(CURDATE()) AND MONTH(d.distribution_date)=MONTH(CURDATE())")->fetchColumn();
+    $month = (int) $pdo->query("SELECT COALESCE(SUM(quantity),0) FROM distribution_items di JOIN distributions d ON d.id=di.distribution_id WHERE YEAR(d.distribution_date)=YEAR(CURDATE()) AND MONTH(d.distribution_date)=MONTH(CURDATE()) AND d.distribution_date<=CURDATE()")->fetchColumn();
     echo '<div class="page-header"><div><p class="eyebrow">Aide à la décision</p><h1>CISCO Intelligence</h1><p class="muted">Une première analyse locale de vos données. Aucun envoi vers un service externe.</p></div></div>';
     echo '<div class="stats-grid compact"><article class="stat-card"><div class="stat-content"><small>Stock total disponible</small><strong>'.money_qty($tot).'</strong></div></article><article class="stat-card"><div class="stat-content"><small>Kits distribués ce mois</small><strong>'.money_qty($month).'</strong></div></article><article class="stat-card"><div class="stat-content"><small>Références sous seuil</small><strong>'.count($low).'</strong></div></article></div>';
     echo '<section class="panel"><div class="panel-head"><div><h3>Diagnostic automatique</h3><p>Constats calculés directement depuis la base CISCO Kit Web.</p></div><span class="pill success">Analyse locale</span></div><div class="insight-list">';
@@ -1553,7 +1657,7 @@ elseif ($p === 'inventory') {
 
     if ($write) {
         echo '<section class="panel form-panel"><div class="panel-head"><h3>Nouvel inventaire</h3></div><form method="post">'.csrf_field();
-        echo '<div class="form-grid"><label>Date<input type="date" name="inventory_date" value="'.date('Y-m-d').'" required></label><label class="wide">Observation<input name="note" placeholder="Inventaire trimestriel, contrôle inopiné…"></label></div>';
+        echo '<div class="form-grid"><label>Date<input type="date" name="inventory_date" value="'.date('Y-m-d').'" max="'.date('Y-m-d').'" required></label><label class="wide">Observation<input name="note" placeholder="Inventaire trimestriel, contrôle inopiné…"></label></div>';
         echo '<h4 class="subheading">Quantités physiques constatées</h4>';
         echo '<p class="muted" style="font-size:.85rem;margin:0 0 .75rem;">Laissez vide les kits non comptés. Saisissez <b>0</b> pour un kit compté à zéro. Le champ vide n\'est pas un zéro.</p>';
         echo '<div class="kit-picker">';
@@ -1623,7 +1727,7 @@ else {
             </section>
 
             <footer class="app-footer">
-                © <?= date('Y') ?> CISCO Midongy-Atsimo · Gestion des stocks et distributions de kits scolaires
+                LONOKY SAMBY HO SOA REKOMA
             </footer>
         </div>
     </div>
